@@ -120,6 +120,7 @@ impl<R: ConnectionProvider> Resolver<R> {
     pub fn builder_with_config(config: ResolverConfig, provider: R) -> ResolverBuilder<R> {
         ResolverBuilder {
             config,
+            cache: None,
             options: ResolverOpts::default(),
             provider,
             #[cfg(feature = "__tls")]
@@ -408,6 +409,7 @@ impl<P: ConnectionProvider> DnsHandle for LookupEither<P> {
 ///
 /// Created by [`Resolver::builder`].
 pub struct ResolverBuilder<P> {
+    cache: Option<ResponseCache>,
     config: ResolverConfig,
     options: ResolverOpts,
     provider: P,
@@ -491,6 +493,13 @@ impl<P: ConnectionProvider> ResolverBuilder<P> {
         self
     }
 
+    /// Reuses cached responses across resolvers with equivalent DNS policies.
+    /// The supplied cache determines capacity and TTL limits, overriding resolver options.
+    pub fn with_cache(mut self, cache: ResponseCache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
     /// Construct the resolver.
     pub fn build(self) -> Result<Resolver<P>, NetError> {
         #[cfg_attr(not(feature = "__dnssec"), allow(unused_mut))]
@@ -501,6 +510,7 @@ impl<P: ConnectionProvider> ResolverBuilder<P> {
                     search,
                     name_servers,
                 },
+            cache,
             mut options,
             provider,
             #[cfg(feature = "__tls")]
@@ -555,10 +565,12 @@ impl<P: ConnectionProvider> ResolverBuilder<P> {
         #[cfg(not(feature = "__dnssec"))]
         let either = LookupEither::Retry(client);
 
-        let cache = ResponseCache::new(
-            context.options.cache_size,
-            TtlConfig::from_opts(&context.options),
-        );
+        let cache = cache.unwrap_or_else(|| {
+            ResponseCache::new(
+                context.options.cache_size,
+                TtlConfig::from_opts(&context.options),
+            )
+        });
         let client_cache =
             CachingClient::with_cache(cache, either, context.options.preserve_intermediates);
 
@@ -1208,6 +1220,37 @@ pub(crate) mod testing {
 #[cfg(feature = "tokio")]
 #[allow(clippy::extra_unused_type_parameters)]
 mod tests {
+    #[test]
+    fn builder_reuses_response_cache() {
+        use crate::proto::{
+            op::{Message, OpCode, Query},
+            rr::{RData, Record, rdata::A},
+        };
+        use std::time::Instant;
+
+        let cache = ResponseCache::new(1, TtlConfig::default());
+        let name = Name::from_ascii("cache.example.org.").unwrap();
+        let query = Query::query(name.clone(), RecordType::A);
+        let mut message = Message::response(0, OpCode::Query);
+        message.add_answer(Record::from_rdata(
+            name,
+            300,
+            RData::A(A::new(192, 0, 2, 1)),
+        ));
+        let now = Instant::now();
+        cache.insert(query.clone(), Ok(message), now);
+        let resolver = Resolver::builder_with_config(
+            ResolverConfig::default(),
+            TokioRuntimeProvider::default(),
+        )
+        .with_cache(cache.clone())
+        .build()
+        .unwrap();
+        assert!(cache.get(&query, now).is_some());
+        resolver.clear_cache();
+        assert!(cache.get(&query, now).is_none());
+    }
+
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Mutex;
 
