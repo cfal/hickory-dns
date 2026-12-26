@@ -1246,6 +1246,10 @@ mod tests {
         .with_cache(cache.clone())
         .build()
         .unwrap();
+        let deadline = now + std::time::Duration::from_secs(300);
+        let margin = std::time::Duration::from_secs(1);
+        assert!(cache.get(&query, deadline - margin).unwrap().is_ok());
+        assert!(cache.get(&query, deadline + margin).is_none());
         assert!(cache.get(&query, now).is_some());
         resolver.clear_cache();
         assert!(cache.get(&query, now).is_none());
