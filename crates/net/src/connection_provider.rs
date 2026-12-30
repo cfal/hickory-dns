@@ -222,6 +222,7 @@ impl<P: RuntimeProvider> ConnectionProvider for P {
                 let connect = QuicClientStream::builder()
                     .crypto_config(cx.tls_config(*disable_sni))
                     .connect_timeout(cx.config.connect_timeout)
+                    .request_timeout(cx.config.timeout)
                     .build_with_future(
                         binder.bind_quic(bind_addr, remote_addr)?,
                         remote_addr,
@@ -252,11 +253,13 @@ impl<P: RuntimeProvider> ConnectionProvider for P {
                     .disable_grease(*disable_grease)
                     .post_only(cx.config.doh_post_only)
                     .connect_timeout(cx.config.connect_timeout)
-                    .build_with_future(
+                    .request_timeout(cx.config.timeout)
+                    .connect_with_future(
                         binder.bind_quic(bind_addr, remote_addr)?,
                         remote_addr,
                         server_name.clone(),
                         path.clone(),
+                        self.create_handle(),
                     );
 
                 Ok(Box::pin(async move {
@@ -766,6 +769,33 @@ mod sni_tests {
     #[tokio::test]
     async fn tls_disable_sni() {
         assert_eq!(tls_client_hello_sni(true).await, None);
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_uses_configured_connect_timeout() {
+        use std::time::Duration;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut config = ConnectionConfig::tls("dns.example.com".into());
+        config.port = listener.local_addr().unwrap().port();
+        let network = NetworkConfig {
+            connect_timeout: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let cx = NetworkContext::new(network).unwrap();
+        let connect = TokioRuntimeProvider::default()
+            .connect(IpAddr::V4(Ipv4Addr::LOCALHOST), &config, &cx)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (result, _socket) = tokio::join!(connect, async {
+                let (stream, _) = listener.accept().await.unwrap();
+                LazyConfigAcceptor::new(Acceptor::default(), stream)
+                    .await
+                    .unwrap()
+            });
+            assert!(matches!(result, Err(NetError::Timeout)));
+        })
+        .await
+        .expect("TLS handshake ignored connect_timeout");
     }
 
     /// Connect over DNS-over-TLS and return the SNI the server sees in the ClientHello.

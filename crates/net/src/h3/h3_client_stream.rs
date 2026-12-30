@@ -9,7 +9,7 @@ use core::fmt::{self, Display};
 use core::future::{Future, poll_fn};
 use core::net::SocketAddr;
 use core::task::Context;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -18,17 +18,17 @@ use h3_quinn::OpenStreams;
 use http::Request;
 use http::response::Parts;
 use quinn::{Endpoint, EndpointConfig, TransportConfig};
-use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use super::{ALPN_H3, BodyStream};
 use crate::DnsRequest;
 use crate::error::NetError;
-use crate::http::{HttpSender, RequestContext, SetHeaders, Version, fetch_body};
+use crate::http::{Driver, HttpSender, RequestContext, SetHeaders, Version, fetch_body};
 use crate::proto::ProtoError;
 use crate::quic::QuicSocket;
 use crate::quic::connect_quic;
+use crate::runtime::{Spawn, TokioHandle};
 use crate::tls::client_config;
 use crate::udp::UdpSocket;
 use crate::xfer::{CONNECT_TIMEOUT, DnsRequestSender, DnsResponseStream};
@@ -39,10 +39,20 @@ use crate::xfer::{CONNECT_TIMEOUT, DnsRequestSender, DnsResponseStream};
 pub struct H3ClientStream {
     // Corresponds to the dns-name of the HTTP/3 server
     name_server: SocketAddr,
-    send_request: SendRequest<OpenStreams, Bytes>,
+    // Only the driver and active requests should pin the QUIC socket.
+    send_request: Weak<SendRequest<OpenStreams, Bytes>>,
     context: Arc<RequestContext>,
-    /// Dropping the last clone of this stops the connection driver task
-    shutdown_tx: mpsc::Sender<()>,
+    driver: Arc<Driver>,
+    request_timeout: Option<Duration>,
+}
+
+struct CloseOnDrop(quinn::Connection);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let code = h3::error::Code::H3_NO_ERROR.value() as u32;
+        self.0.close(code.into(), b"");
+    }
 }
 
 impl H3ClientStream {
@@ -56,6 +66,7 @@ impl H3ClientStream {
             set_headers: None,
             disable_grease: false,
             connect_timeout: CONNECT_TIMEOUT,
+            request_timeout: None,
         }
     }
 }
@@ -67,7 +78,13 @@ impl HttpSender for H3ClientStream {
         body: Option<Bytes>,
     ) -> Result<(Parts, BytesMut), NetError> {
         // Send the request
-        let mut stream = self.send_request.send_request(request).await?;
+        let mut sender = self
+            .send_request
+            .upgrade()
+            .ok_or(NetError::ConnectionClosed)?
+            .as_ref()
+            .clone();
+        let mut stream = sender.send_request(request).await?;
         if let Some(body) = body {
             stream.send_data(body).await?;
         }
@@ -92,11 +109,16 @@ impl HttpSender for H3ClientStream {
 
 impl DnsRequestSender for H3ClientStream {
     fn send(&self, request: DnsRequest) -> DnsResponseStream {
-        self.send_request(request)
+        Box::pin(
+            self.driver
+                .clone()
+                .response(self.send_request(request), self.request_timeout),
+        )
+        .into()
     }
 
     fn shutdown(&self) {
-        let _ = self.shutdown_tx.try_send(());
+        self.driver.shutdown();
     }
 }
 
@@ -120,6 +142,7 @@ pub struct H3ClientStreamBuilder {
     set_headers: Option<Arc<dyn SetHeaders>>,
     disable_grease: bool,
     connect_timeout: Duration,
+    request_timeout: Option<Duration>,
 }
 
 impl H3ClientStreamBuilder {
@@ -154,6 +177,12 @@ impl H3ClientStreamBuilder {
         self
     }
 
+    /// Bound each HTTP/3 exchange, including the complete response body.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = Some(timeout);
+        self
+    }
+
     /// Uses POST even when a DNS query would fit in a GET request.
     pub fn post_only(mut self, post_only: bool) -> Self {
         self.post_only = post_only;
@@ -183,15 +212,22 @@ impl H3ClientStreamBuilder {
         server_name: Arc<str>,
         path: Arc<str>,
     ) -> impl Future<Output = Result<H3ClientStream, NetError>> + Send + 'static {
-        self.connect_with_future(socket, name_server, server_name, path)
+        self.connect_with_future(
+            socket,
+            name_server,
+            server_name,
+            path,
+            TokioHandle::default(),
+        )
     }
 
-    async fn connect_with_future(
+    pub(crate) async fn connect_with_future(
         self,
         socket: QuicSocket,
         name_server: SocketAddr,
         server_name: Arc<str>,
         path: Arc<str>,
+        handle: impl Spawn + Send + Sync + 'static,
     ) -> Result<H3ClientStream, NetError> {
         let endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
@@ -199,7 +235,7 @@ impl H3ClientStreamBuilder {
             socket.into_inner(),
             Arc::new(quinn::TokioRuntime),
         )?;
-        self.connect_inner(endpoint, name_server, server_name, path)
+        self.connect_inner(endpoint, name_server, server_name, path, handle)
             .await
     }
 
@@ -223,8 +259,14 @@ impl H3ClientStreamBuilder {
             socket,
             Arc::new(quinn::TokioRuntime),
         )?;
-        self.connect_inner(endpoint, name_server, server_name, path)
-            .await
+        self.connect_inner(
+            endpoint,
+            name_server,
+            server_name,
+            path,
+            TokioHandle::default(),
+        )
+        .await
     }
 
     async fn connect_inner(
@@ -233,6 +275,7 @@ impl H3ClientStreamBuilder {
         name_server: SocketAddr,
         server_name: Arc<str>,
         path: Arc<str>,
+        handle: impl Spawn + Send + Sync + 'static,
     ) -> Result<H3ClientStream, NetError> {
         let quic_connection = timeout(
             self.connect_timeout,
@@ -251,6 +294,7 @@ impl H3ClientStreamBuilder {
         .await
         .map_err(|_| NetError::Timeout)??;
 
+        let close = CloseOnDrop(quic_connection.clone());
         let h3_connection = h3_quinn::Connection::new(quic_connection);
         let mut builder = h3::client::builder();
         builder.send_grease(!self.disable_grease);
@@ -263,21 +307,16 @@ impl H3ClientStreamBuilder {
             Err(_) => return Err(NetError::Timeout),
         };
 
-        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
-
-        // TODO: hand this back for others to run rather than spawning here?
+        let sender = Arc::new(send_request);
+        let send_request = Arc::downgrade(&sender);
         debug!("h3 connection is ready: {}", name_server);
-        tokio::spawn(async move {
-            tokio::select! {
-                error = poll_fn(|cx| driver.poll_close(cx)) => {
-                    // `poll_close()` strangely unconditionally returns a `ConnectionError`
-                    if !error.is_h3_no_error() {
-                        warn!(%error, "h3 connection failed to close")
-                    }
-                }
-                _ = shutdown_rx.recv() => {
-                    debug!("h3 connection is shutting down: {}", name_server);
-                }
+        let driver = Driver::spawn(handle, async move {
+            // Provider retirement must also close requests still using sender clones.
+            let _close = close;
+            let _sender = sender;
+            let error = poll_fn(|cx| driver.poll_close(cx)).await;
+            if !error.is_h3_no_error() {
+                warn!(%error, "h3 connection failed to close");
             }
         });
 
@@ -291,7 +330,8 @@ impl H3ClientStreamBuilder {
                 post_only: self.post_only,
                 set_headers: self.set_headers,
             }),
-            shutdown_tx,
+            driver,
+            request_timeout: self.request_timeout,
         })
     }
 }

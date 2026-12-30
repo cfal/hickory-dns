@@ -10,6 +10,7 @@
 use core::{net::SocketAddr, str::FromStr};
 use std::println;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use rustls::{ClientConfig, KeyLogFile, ServerConfig, sign::SingleCertAndKey, version::TLS13};
@@ -43,6 +44,12 @@ async fn server_responder(mut server: QuicServer) {
 
             let bytes = stream.receive_bytes().await.expect("failed to receive");
             let client_message = Message::from_vec(&bytes).expect("failed to parse message");
+
+            if client_message.queries[0].name.to_string() == "stall.example.test." {
+                // Hold the request open until the client's deadline closes the connection.
+                let _ = conn.next().await;
+                return;
+            }
 
             // just respond with the same message converted to a response.
             stream
@@ -93,7 +100,9 @@ async fn test_quic_stream() {
     client_config.key_log = Arc::new(KeyLogFile::new());
 
     println!("starting quic connect");
-    let builder = QuicClientStreamBuilder::default().crypto_config(client_config);
+    let builder = QuicClientStreamBuilder::default()
+        .crypto_config(client_config)
+        .request_timeout(Duration::from_secs(1));
     let client_stream = builder
         .build(server_addr, Arc::from("ns.example.com"))
         .await
@@ -122,6 +131,19 @@ async fn test_quic_stream() {
 
     assert_eq!(*response, message.into_response());
 
-    // and finally kill the server
-    server_join.abort();
+    let mut stalled = Message::query();
+    stalled.add_query(Query::new(
+        Name::from_str("stall.example.test.").unwrap(),
+        RecordType::A,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let reply = client_stream.send(stalled.into()).next().await;
+        assert!(
+            matches!(reply, Some(Err(crate::NetError::Timeout))),
+            "{reply:?}"
+        );
+        server_join.await.unwrap();
+    })
+    .await
+    .expect("stalled DoQ request kept its connection open");
 }

@@ -62,7 +62,8 @@ impl<H: DnsHandle> DnsHandle for RetryDnsHandle<H> {
                     | err @ NetError::Dns(DnsError::NoRecordsFound(_))
                     | err @ NetError::Dns(DnsError::DnssecBogus),
                 ) => return Err(err),
-                // Permanent setup, authentication and HTTP errors remain visible.
+                (_, err) if err.is_terminal_doh_error() => return Err(err),
+                // Permanent setup and authentication errors remain visible.
                 (_, err @ NetError::Io(_))
                     if !err.is_connection_closed()
                         && !matches!(&err, NetError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut) =>

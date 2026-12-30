@@ -134,6 +134,7 @@ impl<'a, P: RuntimeProvider> TlsClientStreamBuilder<'a, P> {
             remote_addr,
             server_name.to_owned(),
             Arc::new(config),
+            connect_timeout,
         );
 
         let (exchange, bg) = DnsExchange::<P>::from_stream(
@@ -200,6 +201,7 @@ fn tls_client_connect_with_bind_addr<P: RuntimeProvider>(
             tls_connector,
             tcp,
             name_server,
+            CONNECT_TIMEOUT,
             server_name,
             outbound_messages,
         )
@@ -222,6 +224,7 @@ fn tls_client_connect_with_future<S: DnsTcpStream>(
     socket_addr: SocketAddr,
     server_name: ServerName<'static>,
     client_config: Arc<ClientConfig>,
+    connect_timeout: Duration,
 ) -> (
     impl Future<Output = Result<TlsClientStream<S>, NetError>> + Send + 'static,
     BufDnsStreamHandle,
@@ -237,6 +240,7 @@ fn tls_client_connect_with_future<S: DnsTcpStream>(
             tls_connector,
             stream,
             socket_addr,
+            connect_timeout,
             server_name,
             outbound_messages,
         )
@@ -253,11 +257,12 @@ pub(super) async fn connect_tls_stream<S: DnsTcpStream>(
     tls_connector: TlsConnector,
     stream: S,
     name_server: SocketAddr,
+    connect_timeout: Duration,
     server_name: ServerName<'static>,
     outbound_messages: StreamReceiver,
 ) -> Result<TcpStream<AsyncIoTokioAsStd<TokioTlsClientStream<S>>>, NetError> {
     let stream = AsyncIoStdAsTokio(stream);
-    let s = match timeout(CONNECT_TIMEOUT, tls_connector.connect(server_name, stream)).await {
+    let s = match timeout(connect_timeout, tls_connector.connect(server_name, stream)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return Err(NetError::from(e)),
         Err(_) => {

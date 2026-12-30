@@ -36,6 +36,7 @@ use super::{QuicSocket, quic_config, quic_stream};
 #[derive(Clone)]
 pub struct QuicClientStream {
     quic_connection: Connection,
+    request_timeout: Option<Duration>,
     server_name: Arc<str>,
     name_server: SocketAddr,
 }
@@ -160,7 +161,18 @@ impl DnsRequestSender for QuicClientStream {
     ///    over DoQ, the Message ID MUST be set to 0.
     /// ```
     fn send(&self, request: DnsRequest) -> DnsResponseStream {
-        Box::pin(Self::inner_send(self.quic_connection.clone(), request)).into()
+        let send = Self::inner_send(self.quic_connection.clone(), request);
+        let Some(limit) = self.request_timeout else {
+            return Box::pin(send).into();
+        };
+        let connection = self.quic_connection.clone();
+        Box::pin(async move {
+            timeout(limit, send).await.unwrap_or_else(|_| {
+                connection.close(super::DoqErrorCode::NoError.into(), b"Request timeout");
+                Err(NetError::Timeout)
+            })
+        })
+        .into()
     }
 
     fn shutdown(&self) {
@@ -176,6 +188,7 @@ pub struct QuicClientStreamBuilder {
     transport_config: Arc<TransportConfig>,
     bind_addr: Option<SocketAddr>,
     connect_timeout: Duration,
+    request_timeout: Option<Duration>,
 }
 
 impl QuicClientStreamBuilder {
@@ -188,6 +201,12 @@ impl QuicClientStreamBuilder {
     /// Sets the address to connect from.
     pub fn bind_addr(mut self, bind_addr: SocketAddr) -> Self {
         self.bind_addr = Some(bind_addr);
+        self
+    }
+
+    /// Bound each DNS-over-QUIC exchange.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = Some(timeout);
         self
     }
 
@@ -289,6 +308,7 @@ impl QuicClientStreamBuilder {
 
         Ok(QuicClientStream {
             quic_connection,
+            request_timeout: self.request_timeout,
             server_name,
             name_server,
         })
@@ -337,6 +357,7 @@ impl Default for QuicClientStreamBuilder {
             transport_config: Arc::new(transport_config),
             bind_addr: None,
             connect_timeout: CONNECT_TIMEOUT,
+            request_timeout: None,
         }
     }
 }

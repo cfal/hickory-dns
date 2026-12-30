@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use futures_util::StreamExt;
 use h2::client::SendRequest;
 use http::Request;
 use http::response::Parts;
@@ -26,7 +25,7 @@ use tracing::{debug, warn};
 
 use crate::DnsRequest;
 use crate::error::NetError;
-use crate::http::{HttpSender, RequestContext, SetHeaders, Version, fetch_body};
+use crate::http::{Driver, HttpSender, RequestContext, SetHeaders, Version, fetch_body};
 use crate::runtime::iocompat::AsyncIoStdAsTokio;
 use crate::runtime::{DnsTcpStream, RuntimeProvider, Spawn, TokioRuntimeProvider};
 use crate::xfer::{CONNECT_TIMEOUT, DnsRequestSender, DnsResponseStream};
@@ -41,31 +40,14 @@ pub struct HttpsClientStream {
     driver: Arc<Driver>,
 }
 
-struct Driver {
-    abort: futures_util::future::AbortHandle,
-    _handle: Box<dyn std::any::Any + Send + Sync>,
-}
-
-impl Drop for Driver {
-    fn drop(&mut self) {
-        self.abort.abort();
-    }
-}
-
 fn spawn_driver(
-    mut handle: impl Spawn + Send + Sync + 'static,
+    handle: impl Spawn + Send + Sync + 'static,
     connection: impl Future<Output = Result<(), h2::Error>> + Send + 'static,
 ) -> Arc<Driver> {
-    let (abort, registration) = futures_util::future::AbortHandle::new_pair();
-    handle.spawn_bg(async move {
-        if let Ok(Err(error)) = futures_util::future::Abortable::new(connection, registration).await
-        {
+    Driver::spawn(handle, async move {
+        if let Err(error) = connection.await {
             warn!(%error, "h2 connection failed");
         }
-    });
-    Arc::new(Driver {
-        abort,
-        _handle: Box::new(handle),
     })
 }
 
@@ -166,28 +148,20 @@ impl HttpSender for HttpsClientStream {
 
 impl DnsRequestSender for HttpsClientStream {
     fn send(&self, request: DnsRequest) -> DnsResponseStream {
-        let mut responses = self.send_request(request);
-        let limit = self.request_timeout;
+        let response = self
+            .driver
+            .clone()
+            .response(self.send_request(request), self.request_timeout);
         Box::pin(async move {
-            let response = async move {
-                responses
-                    .next()
-                    .await
-                    .unwrap_or(Err(NetError::ConnectionClosed))
-            };
-            let result = match limit {
-                Some(limit) => timeout(limit, response)
-                    .await
-                    .unwrap_or(Err(NetError::Timeout)),
-                None => response.await,
-            };
-            result.map_err(|error| context("DoH response", error))
+            response
+                .await
+                .map_err(|error| context("DoH response", error))
         })
         .into()
     }
 
     fn shutdown(&self) {
-        self.driver.abort.abort();
+        self.driver.shutdown();
     }
 }
 
@@ -468,7 +442,10 @@ mod tests {
                         let error = reader.await.unwrap().unwrap_err();
                         assert!(matches!(&error, NetError::Io(e) if e.kind() == io::ErrorKind::TimedOut), "{error:?}");
                         drop(release);
+                        // The pooled stream is still alive when the peer sees EOF.
+                        peer.await.unwrap();
                         drop(stream);
+                        return;
                     }
                     Outcome::Unavailable => {
                         release.send(()).unwrap();

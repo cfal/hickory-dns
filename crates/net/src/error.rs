@@ -193,8 +193,22 @@ pub enum NetError {
 }
 
 impl NetError {
-    /// Whether contextual DoH failure is terminal without proving its connection unusable.
+    /// Whether a DoH failure is terminal without proving its connection unusable.
     pub fn is_terminal_doh_error(&self) -> bool {
+        #[cfg(any(feature = "__https", feature = "__h3"))]
+        if matches!(self, Self::Http { .. }) {
+            return true;
+        }
+        #[cfg(feature = "__h3")]
+        if let Self::H3(error) = self {
+            return matches!(
+                error.as_ref(),
+                h3::error::StreamError::RemoteTerminate {
+                    code: h3::error::Code::H3_REQUEST_CANCELLED,
+                    ..
+                }
+            );
+        }
         #[cfg(feature = "__https")]
         if let Self::Io(error) = self {
             return error
@@ -248,17 +262,11 @@ impl NetError {
 
             // An HTTP/2 or HTTP/3 connection or stream failure.
             #[cfg(any(feature = "__https", feature = "__h3"))]
-            Self::Http { .. } => true,
+            Self::Http { .. } => false,
             #[cfg(feature = "__https")]
             Self::H2(_) => true,
             #[cfg(feature = "__h3")]
-            Self::H3(error) => !matches!(
-                error.as_ref(),
-                h3::error::StreamError::RemoteTerminate {
-                    code: h3::error::Code::H3_REQUEST_CANCELLED,
-                    ..
-                }
-            ),
+            Self::H3(_) => !self.is_terminal_doh_error(),
             #[cfg(any(feature = "__https", feature = "__h3"))]
             Self::InvalidContentType(_) => true,
 

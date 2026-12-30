@@ -26,6 +26,62 @@ use crate::error::NetError;
 use crate::proto::op::{DnsResponse, OpCode};
 use crate::xfer::DnsResponseStream;
 
+/// A DoH connection lives only while the provider and at least one client or
+/// outstanding request still own it. A transport timeout retires it immediately.
+pub(crate) struct Driver {
+    abort: futures_util::future::AbortHandle,
+    _handle: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl Driver {
+    pub(crate) fn spawn(
+        mut handle: impl crate::runtime::Spawn + Send + Sync + 'static,
+        connection: impl Future<Output = ()> + Send + 'static,
+    ) -> Arc<Self> {
+        let (abort, registration) = futures_util::future::AbortHandle::new_pair();
+        handle.spawn_bg(async move {
+            let _ = futures_util::future::Abortable::new(connection, registration).await;
+        });
+        Arc::new(Self {
+            abort,
+            _handle: Box::new(handle),
+        })
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.abort.abort();
+    }
+
+    pub(crate) async fn response(
+        self: Arc<Self>,
+        mut responses: DnsResponseStream,
+        limit: Option<std::time::Duration>,
+    ) -> Result<DnsResponse, NetError> {
+        let response = async move {
+            responses
+                .next()
+                .await
+                .unwrap_or(Err(NetError::ConnectionClosed))
+        };
+        let result = match limit {
+            Some(limit) => tokio::time::timeout(limit, response)
+                .await
+                .unwrap_or(Err(NetError::Timeout)),
+            None => response.await,
+        };
+        if matches!(result, Err(NetError::Timeout)) {
+            self.shutdown();
+        }
+        result
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 pub(crate) struct RequestContext {
     pub(crate) version: Version,
     pub(crate) server_name: Arc<str>,
@@ -396,12 +452,7 @@ pub(crate) trait HttpSender: Clone + Send + 'static {
             if !parts.status.is_success() {
                 return Err(NetError::Http {
                     status: parts.status,
-                    body: match sender.context().version {
-                        #[cfg(feature = "__https")]
-                        Version::Http2 => "[redacted]".into(),
-                        #[cfg(feature = "__h3")]
-                        Version::Http3 => String::from_utf8_lossy(&response_bytes).into_owned(),
-                    },
+                    body: "[redacted]".into(),
                 });
             }
 
