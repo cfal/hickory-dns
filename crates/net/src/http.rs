@@ -391,7 +391,12 @@ pub(crate) trait HttpSender: Clone + Send + 'static {
             if !parts.status.is_success() {
                 return Err(NetError::Http {
                     status: parts.status,
-                    body: String::from_utf8_lossy(response_bytes.as_ref()).into_owned(),
+                    body: match sender.context().version {
+                        #[cfg(feature = "__https")]
+                        Version::Http2 => "[redacted]".into(),
+                        #[cfg(feature = "__h3")]
+                        Version::Http3 => String::from_utf8_lossy(&response_bytes).into_owned(),
+                    },
                 });
             }
 

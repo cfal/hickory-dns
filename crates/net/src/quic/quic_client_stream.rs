@@ -162,6 +162,11 @@ impl DnsRequestSender for QuicClientStream {
     fn send(&self, request: DnsRequest) -> DnsResponseStream {
         Box::pin(Self::inner_send(self.quic_connection.clone(), request)).into()
     }
+
+    fn shutdown(&self) {
+        self.quic_connection
+            .close(super::DoqErrorCode::NoError.into(), b"Shutdown");
+    }
 }
 
 /// A QUIC connection builder for DNS-over-QUIC

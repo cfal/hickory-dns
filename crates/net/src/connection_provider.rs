@@ -194,7 +194,8 @@ impl<P: RuntimeProvider> ConnectionProvider for P {
             ) => {
                 let mut builder =
                     HttpsClientStream::builder(Arc::new(cx.tls_config(*disable_sni)), self.clone())
-                        .connect_timeout(cx.config.connect_timeout);
+                        .connect_timeout(cx.config.connect_timeout)
+                        .request_timeout(cx.config.timeout);
                 if let Some(bind_addr) = config.bind_addr {
                     builder.bind_addr(bind_addr);
                 }

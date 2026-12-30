@@ -214,6 +214,9 @@ impl DnsStreamHandle for BufDnsStreamHandle {
 pub trait DnsRequestSender: Send + Sync + 'static {
     /// Send a message, and return a stream of responses
     fn send(&self, request: DnsRequest) -> DnsResponseStream;
+
+    /// Retires the shared background driver, if this sender owns one.
+    fn shutdown(&self) {}
 }
 
 /// Types that send DNS requests over a connection driven by a background task

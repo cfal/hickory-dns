@@ -406,6 +406,7 @@ impl<S: DnsClientStream> Stream for DnsMultiplexer<S> {
 /// DnsExchange assumes that the underlying stream is responsible for this.
 #[must_use = "futures do nothing unless polled"]
 pub(crate) struct DnsExchange<P> {
+    abort: futures_util::future::AbortHandle,
     sender: BufDnsRequestStreamHandle<P>,
 }
 
@@ -418,17 +419,22 @@ impl<P: RuntimeProvider> DnsExchange<P> {
     /// background task.
     pub(crate) fn from_stream<S: DnsExchangeStream>(stream: S) -> (Self, impl Future<Output = ()>) {
         let (sender, outbound_messages) = mpsc::channel(DEFAULT_STREAM_BUFFER_SIZE);
+        let (abort, registration) = futures_util::future::AbortHandle::new_pair();
         (
             Self {
+                abort,
                 sender: BufDnsRequestStreamHandle {
                     sender,
                     _phantom: PhantomData,
                 },
             },
-            DnsExchangeBackground {
-                io_stream: stream,
-                outbound_messages: outbound_messages.peekable(),
-                marker: PhantomData::<P::Timer>,
+            async move {
+                let driver = DnsExchangeBackground {
+                    io_stream: stream,
+                    outbound_messages: outbound_messages.peekable(),
+                    marker: PhantomData::<P::Timer>,
+                };
+                let _ = futures_util::future::Abortable::new(driver, registration).await;
             },
         )
     }
@@ -437,6 +443,7 @@ impl<P: RuntimeProvider> DnsExchange<P> {
 impl<P: Clone> Clone for DnsExchange<P> {
     fn clone(&self) -> Self {
         Self {
+            abort: self.abort.clone(),
             sender: self.sender.clone(),
         }
     }
@@ -457,6 +464,10 @@ impl<P: RuntimeProvider> DnsHandle for DnsExchange<P> {
 impl<P: RuntimeProvider> DnsRequestSender for DnsExchange<P> {
     fn send(&self, request: DnsRequest) -> DnsResponseStream {
         self.sender.send(request)
+    }
+
+    fn shutdown(&self) {
+        self.abort.abort();
     }
 }
 
@@ -753,6 +764,23 @@ mod test {
             DnsRequest::new(query, DnsRequestOptions::default()),
             vec![msg1, msg2],
         )
+    }
+
+    #[tokio::test]
+    async fn shutdown_retires_the_exchange_for_all_senders() {
+        let multiplexer = get_mocked_multiplexer(vec![]).await;
+        let (exchange, driver) =
+            DnsExchange::<crate::runtime::TokioRuntimeProvider>::from_stream(multiplexer);
+        let mut driver = Box::pin(driver);
+        assert!(futures_util::poll!(&mut driver).is_pending());
+        let other = exchange.clone();
+        exchange.shutdown();
+        assert!(futures_util::poll!(&mut driver).is_ready());
+        let error = DnsRequestSender::send(&other, a_query_answer().0)
+            .first_answer()
+            .await
+            .unwrap_err();
+        assert!(error.is_connection_closed());
     }
 
     /// How many times one poll of a multiplexer with `ready` messages waiting asks to be woken.

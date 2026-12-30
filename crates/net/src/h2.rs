@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt;
 use h2::client::SendRequest;
 use http::Request;
 use http::response::Parts;
@@ -27,7 +28,7 @@ use crate::DnsRequest;
 use crate::error::NetError;
 use crate::http::{HttpSender, RequestContext, SetHeaders, Version, fetch_body};
 use crate::runtime::iocompat::AsyncIoStdAsTokio;
-use crate::runtime::{DnsTcpStream, RuntimeProvider};
+use crate::runtime::{DnsTcpStream, RuntimeProvider, Spawn, TokioRuntimeProvider};
 use crate::xfer::{CONNECT_TIMEOUT, DnsRequestSender, DnsResponseStream};
 
 /// A DNS client connection for DNS-over-HTTPS
@@ -36,6 +37,87 @@ use crate::xfer::{CONNECT_TIMEOUT, DnsRequestSender, DnsResponseStream};
 pub struct HttpsClientStream {
     context: Arc<RequestContext>,
     h2: SendRequest<Bytes>,
+    request_timeout: Option<Duration>,
+    driver: Arc<Driver>,
+}
+
+struct Driver {
+    abort: futures_util::future::AbortHandle,
+    _handle: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
+
+fn spawn_driver(
+    mut handle: impl Spawn + Send + Sync + 'static,
+    connection: impl Future<Output = Result<(), h2::Error>> + Send + 'static,
+) -> Arc<Driver> {
+    let (abort, registration) = futures_util::future::AbortHandle::new_pair();
+    handle.spawn_bg(async move {
+        if let Ok(Err(error)) = futures_util::future::Abortable::new(connection, registration).await
+        {
+            warn!(%error, "h2 connection failed");
+        }
+    });
+    Arc::new(Driver {
+        abort,
+        _handle: Box::new(handle),
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct HttpsError {
+    stage: &'static str,
+    source: NetError,
+    pub(crate) terminal: bool,
+}
+
+impl std::fmt::Display for HttpsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.stage, self.source)
+    }
+}
+
+impl std::error::Error for HttpsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match &self.source {
+            NetError::Io(error) => error.as_ref(),
+            NetError::H2(error) => error.as_ref(),
+            source => source,
+        })
+    }
+}
+
+fn context(stage: &'static str, source: NetError) -> NetError {
+    let kind = match &source {
+        NetError::Io(error) => error.kind(),
+        NetError::Timeout => io::ErrorKind::TimedOut,
+        NetError::H2(error) if error.is_io() => match error.get_io().unwrap().kind() {
+            io::ErrorKind::InvalidData | io::ErrorKind::Other => io::ErrorKind::ConnectionAborted,
+            kind => kind,
+        },
+        NetError::H2(error)
+            if !error.is_reset() || error.reason() == Some(h2::Reason::REFUSED_STREAM) =>
+        {
+            io::ErrorKind::ConnectionAborted
+        }
+        NetError::ConnectionClosed => io::ErrorKind::ConnectionAborted,
+        _ => io::ErrorKind::Other,
+    };
+    // Setup I/O errors may fail over; only stream-local or HTTP failures are terminal.
+    let terminal = kind == io::ErrorKind::Other && !matches!(source, NetError::Io(_));
+    NetError::Io(Arc::new(io::Error::new(
+        kind,
+        HttpsError {
+            stage,
+            source,
+            terminal,
+        },
+    )))
 }
 
 impl HttpsClientStream {
@@ -50,6 +132,7 @@ impl HttpsClientStream {
             bind_addr: None,
             set_headers: None,
             connect_timeout: CONNECT_TIMEOUT,
+            request_timeout: None,
         }
     }
 }
@@ -82,7 +165,28 @@ impl HttpSender for HttpsClientStream {
 
 impl DnsRequestSender for HttpsClientStream {
     fn send(&self, request: DnsRequest) -> DnsResponseStream {
-        self.send_request(request)
+        let mut responses = self.send_request(request);
+        let limit = self.request_timeout;
+        Box::pin(async move {
+            let response = async move {
+                responses
+                    .next()
+                    .await
+                    .unwrap_or(Err(NetError::ConnectionClosed))
+            };
+            let result = match limit {
+                Some(limit) => timeout(limit, response)
+                    .await
+                    .unwrap_or(Err(NetError::Timeout)),
+                None => response.await,
+            };
+            result.map_err(|error| context("DoH response", error))
+        })
+        .into()
+    }
+
+    fn shutdown(&self) {
+        self.driver.abort.abort();
     }
 }
 
@@ -94,6 +198,7 @@ pub struct HttpsClientStreamBuilder<P> {
     bind_addr: Option<SocketAddr>,
     set_headers: Option<Arc<dyn SetHeaders>>,
     connect_timeout: Duration,
+    request_timeout: Option<Duration>,
 }
 
 impl<P: RuntimeProvider> HttpsClientStreamBuilder<P> {
@@ -115,6 +220,12 @@ impl<P: RuntimeProvider> HttpsClientStreamBuilder<P> {
         self
     }
 
+    /// Bounds each complete HTTP exchange, independently of the connection deadline.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = Some(timeout);
+        self
+    }
+
     /// Creates a new HttpsStream to the specified name_server
     ///
     /// # Arguments
@@ -128,27 +239,74 @@ impl<P: RuntimeProvider> HttpsClientStreamBuilder<P> {
         server_name: Arc<str>,
         query_path: Arc<str>,
     ) -> impl Future<Output = Result<HttpsClientStream, NetError>> + Send + 'static {
-        connect(
+        let mut handle = self.provider.create_handle();
+        let setup = connect_with_handle(
             self.provider.connect_tcp(name_server, self.bind_addr, None),
             self.client_config,
             name_server,
-            server_name,
-            query_path,
-            self.set_headers,
+            RequestContext {
+                version: Version::Http2,
+                server_name,
+                query_path,
+                set_headers: self.set_headers,
+            },
             self.connect_timeout,
-        )
+            self.provider.create_handle(),
+        );
+        async move {
+            // The runtime can retire setup while TLS or HTTP/2 is still handshaking.
+            let (mut result, receive) = futures_channel::oneshot::channel();
+            handle.spawn_bg(async move {
+                tokio::select! {
+                    biased;
+                    _ = poll_fn(|cx| result.poll_canceled(cx)) => {},
+                    stream = setup => { let _ = result.send(stream); },
+                }
+            });
+            let mut stream = receive.await.map_err(|_| {
+                context(
+                    "DoH setup retired",
+                    io::Error::from(io::ErrorKind::ConnectionAborted).into(),
+                )
+            })??;
+            stream.request_timeout = self.request_timeout;
+            Ok(stream)
+        }
     }
 }
 
 /// Creates a new HttpsStream with existing connection
 pub fn connect(
     tcp: impl Future<Output = Result<impl DnsTcpStream, io::Error>> + Send + 'static,
-    mut client_config: Arc<ClientConfig>,
+    client_config: Arc<ClientConfig>,
     name_server: SocketAddr,
     server_name: Arc<str>,
     query_path: Arc<str>,
     set_headers: Option<Arc<dyn SetHeaders>>,
     connect_timeout: Duration,
+) -> impl Future<Output = Result<HttpsClientStream, NetError>> + Send + 'static {
+    connect_with_handle(
+        tcp,
+        client_config,
+        name_server,
+        RequestContext {
+            version: Version::Http2,
+            server_name,
+            query_path,
+            set_headers,
+        },
+        connect_timeout,
+        TokioRuntimeProvider::default().create_handle(),
+    )
+}
+
+fn connect_with_handle(
+    tcp: impl Future<Output = Result<impl DnsTcpStream, io::Error>> + Send + 'static,
+    mut client_config: Arc<ClientConfig>,
+    name_server: SocketAddr,
+    context: RequestContext,
+    connect_timeout: Duration,
+    handle: impl Spawn + Send + Sync + 'static,
 ) -> impl Future<Output = Result<HttpsClientStream, NetError>> + Send + 'static {
     // ensure the ALPN protocol is set correctly
     if client_config.alpn_protocols.is_empty() {
@@ -158,12 +316,7 @@ pub fn connect(
         client_config = Arc::new(client_cfg);
     }
 
-    let context = Arc::new(RequestContext {
-        version: Version::Http2,
-        server_name,
-        query_path,
-        set_headers,
-    });
+    let context = Arc::new(context);
 
     async move {
         let tls_server_name = match ServerName::try_from(&*context.server_name) {
@@ -177,27 +330,31 @@ pub fn connect(
         };
 
         let (h2, driver) = timeout(connect_timeout, async {
-            let tcp = tcp.await?;
+            let tcp = tcp
+                .await
+                .map_err(|e| self::context("DoH proxy setup", e.into()))?;
             let tls = TlsConnector::from(client_config)
                 .connect(tls_server_name, AsyncIoStdAsTokio(tcp))
                 .await
-                .map_err(NetError::from)?;
+                .map_err(|e| self::context("DoH TLS handshake", e.into()))?;
 
             let mut handshake = h2::client::Builder::new();
             handshake.enable_push(false);
-            handshake.handshake(tls).await.map_err(NetError::from)
+            handshake
+                .handshake(tls)
+                .await
+                .map_err(|e| self::context("DoH H2 setup", e.into()))
         })
         .await
-        .map_err(|_| NetError::Timeout)??;
+        .map_err(|_| self::context("DoH connection setup", NetError::Timeout))??;
 
         debug!("h2 connection established to: {name_server}");
-        tokio::spawn(async {
-            if let Err(error) = driver.await {
-                warn!(%error, "h2 connection failed");
-            }
-        });
-
-        Ok(HttpsClientStream { h2, context })
+        Ok(HttpsClientStream {
+            h2,
+            context,
+            request_timeout: None,
+            driver: spawn_driver(handle, driver),
+        })
     }
 }
 
@@ -217,6 +374,190 @@ mod tests {
     use crate::proto::rr::{Name, RData, RecordType};
     use crate::runtime::TokioRuntimeProvider;
     use crate::tls::client_config;
+
+    #[tokio::test]
+    async fn active_response_survives_goaway_but_retirement_cancels_it() {
+        #[derive(Clone, Copy)]
+        enum Outcome {
+            Drain,
+            Retire,
+            Timeout,
+            Unavailable,
+        }
+        for outcome in [
+            Outcome::Drain,
+            Outcome::Retire,
+            Outcome::Timeout,
+            Outcome::Unavailable,
+        ] {
+            timeout(Duration::from_secs(5), async {
+                let (client, server) = tokio::io::duplex(65536);
+                let (client, server) =
+                    tokio::join!(h2::client::handshake(client), h2::server::handshake(server));
+                let (sender, connection) = client.unwrap();
+                let driver = spawn_driver(TokioRuntimeProvider::default().create_handle(), connection);
+                let mut server = server.unwrap();
+                let (accepted, ready) = tokio::sync::oneshot::channel();
+                let (release, released) = tokio::sync::oneshot::channel();
+                let peer = tokio::spawn(async move {
+                    let (request, mut respond) = server.accept().await.unwrap().unwrap();
+                    let bytes = Version::Http2.message_from(request, "/dns-query".into(), None).await.unwrap();
+                    let response = Message::from_vec(&bytes).unwrap().into_response().to_vec().unwrap();
+                    let reply = tokio::spawn(async move {
+                        if released.await.is_err() {
+                            return;
+                        }
+                        let (status, body) = match outcome {
+                            Outcome::Unavailable => (503, b"private diagnostics".to_vec()),
+                            _ => (200, response),
+                        };
+                        let head = http::Response::builder()
+                            .status(status)
+                            .header("content-type", "application/dns-message")
+                            .header("content-length", body.len())
+                            .body(()).unwrap();
+                        let mut send = respond.send_response(head, false).unwrap();
+                        send.send_data(Bytes::from(body), true).unwrap();
+                    });
+                    if matches!(outcome, Outcome::Drain | Outcome::Retire) {
+                        server.graceful_shutdown();
+                    }
+                    accepted.send(()).unwrap();
+                    while server.accept().await.is_some() {}
+                    reply.await.unwrap();
+                });
+                let stream = HttpsClientStream {
+                    h2: sender,
+                    context: Arc::new(RequestContext {
+                        version: Version::Http2,
+                        server_name: Arc::from("test.example"),
+                        query_path: Arc::from("/dns-query"),
+                        set_headers: None,
+                    }),
+                    request_timeout: matches!(outcome, Outcome::Timeout).then_some(Duration::from_millis(100)),
+                    driver,
+                };
+                let mut message = Message::query();
+                message.add_query(Query::new(Name::from_ascii("example.com.").unwrap(), RecordType::A));
+                let mut response = stream.send(message.into());
+                let reader = tokio::spawn(async move { response.first_answer().await });
+                ready.await.unwrap();
+                match outcome {
+                    Outcome::Drain => {
+                        drop(stream);
+                        release.send(()).unwrap();
+                        reader.await.unwrap().unwrap();
+                    }
+                    Outcome::Retire => {
+                        stream.shutdown();
+                        assert!(reader.await.unwrap().is_err());
+                        drop(release);
+                    }
+                    Outcome::Timeout => {
+                        let error = reader.await.unwrap().unwrap_err();
+                        assert!(matches!(&error, NetError::Io(e) if e.kind() == io::ErrorKind::TimedOut), "{error:?}");
+                        drop(release);
+                        drop(stream);
+                    }
+                    Outcome::Unavailable => {
+                        release.send(()).unwrap();
+                        let error = reader.await.unwrap().unwrap_err();
+                        assert!(error.is_terminal_doh_error());
+                        assert!(error.to_string().contains("503"));
+                        assert!(!format!("{error:?}").contains("private diagnostics"));
+                        drop(stream);
+                    }
+                }
+                peer.await.unwrap();
+            }).await.expect("DoH driver failed to retire");
+        }
+    }
+
+    #[tokio::test]
+    async fn contextual_errors_preserve_transport_and_setup_provenance() {
+        use io::ErrorKind;
+        struct FailedIo(ErrorKind);
+        impl io::Read for FailedIo {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "outer transport failed"))
+            }
+        }
+        impl io::Write for FailedIo {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "outer transport failed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        async fn transport_error(kind: ErrorKind) -> NetError {
+            let io = AsyncIoStdAsTokio(futures_util::io::AllowStdIo::new(FailedIo(kind)));
+            let error = h2::client::handshake(io)
+                .await
+                .err()
+                .expect("failed transport");
+            assert!(error.is_io());
+            error.into()
+        }
+        for (stage, source, kind, terminal) in [
+            (
+                "DoH proxy setup",
+                NetError::from(io::Error::other("CONNECT rejected")),
+                ErrorKind::Other,
+                false,
+            ),
+            (
+                "DoH TLS handshake",
+                NetError::from(io::Error::other("proxy read failed")),
+                ErrorKind::Other,
+                false,
+            ),
+            (
+                "DoH TLS handshake",
+                NetError::from(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "certificate rejected",
+                )),
+                ErrorKind::InvalidData,
+                false,
+            ),
+            (
+                "DoH response body",
+                transport_error(ErrorKind::Other).await,
+                ErrorKind::ConnectionAborted,
+                false,
+            ),
+            (
+                "DoH response headers",
+                transport_error(ErrorKind::InvalidData).await,
+                ErrorKind::ConnectionAborted,
+                false,
+            ),
+            (
+                "DoH response body",
+                NetError::Timeout,
+                ErrorKind::TimedOut,
+                false,
+            ),
+            (
+                "DoH response headers",
+                NetError::from("HTTP status 503"),
+                ErrorKind::Other,
+                true,
+            ),
+        ] {
+            let error = context(stage, source);
+            assert_eq!(error.is_terminal_doh_error(), terminal, "{error:?}");
+            assert_eq!(error.is_transport_error(), !terminal, "{error:?}");
+            let NetError::Io(error) = error else {
+                panic!("{error:?}")
+            };
+            assert_eq!(error.kind(), kind, "{error:?}");
+            let cause = error.get_ref().unwrap();
+            assert!(cause.source().is_some());
+            assert!(error.to_string().contains(stage));
+        }
+    }
 
     #[cfg(any(feature = "webpki-roots", feature = "rustls-platform-verifier"))]
     #[tokio::test]

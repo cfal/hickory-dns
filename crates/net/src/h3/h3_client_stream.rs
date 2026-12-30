@@ -42,7 +42,7 @@ pub struct H3ClientStream {
     send_request: SendRequest<OpenStreams, Bytes>,
     context: Arc<RequestContext>,
     /// Dropping the last clone of this stops the connection driver task
-    _shutdown_tx: mpsc::Sender<()>,
+    shutdown_tx: mpsc::Sender<()>,
 }
 
 impl H3ClientStream {
@@ -92,6 +92,10 @@ impl HttpSender for H3ClientStream {
 impl DnsRequestSender for H3ClientStream {
     fn send(&self, request: DnsRequest) -> DnsResponseStream {
         self.send_request(request)
+    }
+
+    fn shutdown(&self) {
+        let _ = self.shutdown_tx.try_send(());
     }
 }
 
@@ -278,7 +282,7 @@ impl H3ClientStreamBuilder {
                 query_path: path,
                 set_headers: self.set_headers,
             }),
-            _shutdown_tx: shutdown_tx,
+            shutdown_tx,
         })
     }
 }
