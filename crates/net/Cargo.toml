@@ -83,6 +83,7 @@ tokio-rustls = { workspace = true, optional = true, features = ["early-data"] }
 webpki-roots = { workspace = true, optional = true }
 
 [dev-dependencies]
+h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 futures-executor = { workspace = true, default-features = false, features = ["std"] }
 serde_json = { workspace = true }
 test-support.workspace = true

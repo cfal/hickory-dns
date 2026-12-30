@@ -240,7 +240,13 @@ impl NetError {
             #[cfg(feature = "__https")]
             Self::H2(_) => true,
             #[cfg(feature = "__h3")]
-            Self::H3(_) => true,
+            Self::H3(error) => !matches!(
+                error.as_ref(),
+                h3::error::StreamError::RemoteTerminate {
+                    code: h3::error::Code::H3_REQUEST_CANCELLED,
+                    ..
+                }
+            ),
             #[cfg(any(feature = "__https", feature = "__h3"))]
             Self::InvalidContentType(_) => true,
 
@@ -304,7 +310,22 @@ impl NetError {
                 err.is_io() || err.is_go_away() || err.reason() == Some(h2::Reason::REFUSED_STREAM)
             }
             #[cfg(feature = "__h3")]
-            Self::H3(err) => err.is_h3_no_error(),
+            Self::H3(err) => {
+                use h3::error::{ConnectionError, StreamError};
+                use h3::quic::ConnectionErrorIncoming;
+
+                err.is_h3_no_error()
+                    || matches!(
+                        err.as_ref(),
+                        StreamError::ConnectionError {
+                            0: ConnectionError::Remote {
+                                0: ConnectionErrorIncoming::ApplicationClose { .. },
+                                ..
+                            },
+                            ..
+                        }
+                    )
+            }
             Self::ConnectionClosed => true,
             Self::Io(err) => matches!(
                 err.kind(),
@@ -702,5 +723,39 @@ mod tests {
         assert!(
             !NetError::QuinnConnection(quinn::ConnectionError::TimedOut).is_connection_closed()
         );
+    }
+
+    #[cfg(feature = "__h3")]
+    #[test]
+    fn is_connection_closed_h3_distinguishes_connection_and_stream_errors() {
+        use h3::error::{Code, ConnectionError, StreamError};
+        use h3::quic::ConnectionErrorIncoming;
+
+        for error_code in [0x100, 0x10c, 0x101] {
+            let error = StreamError::ConnectionError(ConnectionError::Remote(
+                ConnectionErrorIncoming::ApplicationClose { error_code },
+            ));
+            assert!(NetError::from(error).is_connection_closed());
+        }
+        for error in [
+            StreamError::RemoteTerminate {
+                code: Code::H3_REQUEST_CANCELLED,
+            },
+            StreamError::StreamError {
+                code: Code::H3_INTERNAL_ERROR,
+                reason: "local protocol error".into(),
+            },
+            StreamError::ConnectionError(ConnectionError::Timeout),
+            StreamError::ConnectionError(ConnectionError::Remote(ConnectionErrorIncoming::Timeout)),
+            StreamError::Undefined(Box::new(io::Error::other("opaque transport error"))),
+            StreamError::HeaderTooBig {
+                actual_size: 2,
+                max_size: 1,
+            },
+            StreamError::RemoteClosing,
+        ] {
+            let error = NetError::from(error);
+            assert!(!error.is_connection_closed(), "{error:?}");
+        }
     }
 }

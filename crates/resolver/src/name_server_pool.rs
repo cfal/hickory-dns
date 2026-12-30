@@ -1770,6 +1770,30 @@ mod tests {
 
     #[tokio::test]
     async fn pool_retries_on_connection_closed() {
+        check_closed_server(NetError::ConnectionClosed, 1).await;
+    }
+
+    #[cfg(feature = "__h3")]
+    #[tokio::test]
+    async fn h3_close_preserves_pending_sibling() {
+        use h3::error::{ConnectionError, StreamError};
+        use h3::quic::ConnectionErrorIncoming;
+
+        let closed: NetError = StreamError::ConnectionError(ConnectionError::Remote(
+            ConnectionErrorIncoming::ApplicationClose { error_code: 0x10c },
+        ))
+        .into();
+        assert!(ErrorRank::from(&closed) > ErrorRank::from(&NetError::NoConnections));
+        check_closed_server(closed, 2).await;
+
+        let cancelled: NetError = StreamError::RemoteTerminate {
+            code: h3::error::Code::H3_REQUEST_CANCELLED,
+        }
+        .into();
+        assert!(!cancelled.is_transport_error());
+    }
+
+    async fn check_closed_server(error: NetError, concurrency: usize) {
         subscribe();
 
         let closed_ip = IpAddr::from([192, 0, 2, 1]);
@@ -1782,9 +1806,10 @@ mod tests {
         let provider = ConnectionClosedProvider {
             inner: MockProvider::new(handler),
             closed_ip,
+            error,
         };
         let opts = ResolverOpts {
-            num_concurrent_reqs: 1,
+            num_concurrent_reqs: concurrency,
             server_ordering_strategy: ServerOrderingStrategy::UserProvidedOrder,
             ..ResolverOpts::default()
         };
@@ -1835,6 +1860,7 @@ mod tests {
     struct ConnectionClosedProvider {
         inner: MockProvider,
         closed_ip: IpAddr,
+        error: NetError,
     }
 
     impl ConnectionProvider for ConnectionClosedProvider {
@@ -1848,7 +1874,7 @@ mod tests {
             cx: &NetworkContext,
         ) -> Result<Self::FutureConn, NetError> {
             if ip == self.closed_ip {
-                return Ok(Box::pin(future::ready(Err(NetError::ConnectionClosed))));
+                return Ok(Box::pin(future::ready(Err(self.error.clone()))));
             }
 
             self.inner.connect(ip, config, cx)
