@@ -334,17 +334,24 @@ impl NetError {
                 use h3::error::{ConnectionError, StreamError};
                 use h3::quic::ConnectionErrorIncoming;
 
-                err.is_h3_no_error()
-                    || matches!(
-                        err.as_ref(),
-                        StreamError::ConnectionError {
-                            0: ConnectionError::Remote {
-                                0: ConnectionErrorIncoming::ApplicationClose { .. },
-                                ..
-                            },
-                            ..
-                        }
-                    )
+                if let StreamError::ConnectionError(ConnectionError::Remote(remote)) = err.as_ref()
+                {
+                    match remote {
+                        ConnectionErrorIncoming::ApplicationClose { .. }
+                        | ConnectionErrorIncoming::ConnectionClosed { .. } => true,
+                        // h3-quinn preserves a local driver close as a typed cause.
+                        ConnectionErrorIncoming::Undefined(cause) => matches!(
+                            cause.downcast_ref::<quinn::ConnectionError>(),
+                            Some(
+                                quinn::ConnectionError::LocallyClosed
+                                    | quinn::ConnectionError::Reset
+                            )
+                        ),
+                        _ => false,
+                    }
+                } else {
+                    err.is_h3_no_error()
+                }
             }
             Self::ConnectionClosed => true,
             Self::Io(err) => matches!(
@@ -356,11 +363,16 @@ impl NetError {
                     | io::ErrorKind::UnexpectedEof
             ),
             #[cfg(feature = "__quic")]
-            Self::QuinnConnection(err) => matches!(
+            Self::QuinnConnection(err)
+            | Self::QuinnWriteError(quinn::WriteError::ConnectionLost(err))
+            | Self::QuinnReadError(quinn::ReadExactError::ReadError(
+                quinn::ReadError::ConnectionLost(err),
+            )) => matches!(
                 err,
                 quinn::ConnectionError::ConnectionClosed(_)
                     | quinn::ConnectionError::ApplicationClosed(_)
                     | quinn::ConnectionError::Reset
+                    | quinn::ConnectionError::LocallyClosed
             ),
             _ => false,
         }
@@ -739,10 +751,22 @@ mod tests {
     #[cfg(feature = "__quic")]
     #[test]
     fn is_connection_closed_quic_excludes_timeout() {
-        assert!(NetError::QuinnConnection(quinn::ConnectionError::Reset).is_connection_closed());
-        assert!(
-            !NetError::QuinnConnection(quinn::ConnectionError::TimedOut).is_connection_closed()
-        );
+        for (error, closed) in [
+            (quinn::ConnectionError::LocallyClosed, true),
+            (quinn::ConnectionError::Reset, true),
+            (quinn::ConnectionError::TimedOut, false),
+        ] {
+            let write = quinn::WriteError::ConnectionLost(error.clone());
+            let read =
+                quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(error.clone()));
+            for error in [
+                NetError::from(error),
+                NetError::from(write),
+                NetError::from(read),
+            ] {
+                assert_eq!(error.is_connection_closed(), closed, "{error:?}");
+            }
+        }
     }
 
     #[cfg(feature = "__h3")]
@@ -750,6 +774,11 @@ mod tests {
     fn is_connection_closed_h3_distinguishes_connection_and_stream_errors() {
         use h3::error::{Code, ConnectionError, StreamError};
         use h3::quic::ConnectionErrorIncoming;
+
+        let local = StreamError::ConnectionError(ConnectionError::Remote(
+            ConnectionErrorIncoming::Undefined(Arc::new(quinn::ConnectionError::LocallyClosed)),
+        ));
+        assert!(NetError::from(local).is_connection_closed());
 
         for error_code in [0x100, 0x10c, 0x101] {
             let error = StreamError::ConnectionError(ConnectionError::Remote(

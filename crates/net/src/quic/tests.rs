@@ -46,8 +46,12 @@ async fn server_responder(mut server: QuicServer) {
             let client_message = Message::from_vec(&bytes).expect("failed to parse message");
 
             if client_message.queries[0].name.to_string() == "stall.example.test." {
-                // Hold the request open until the client's deadline closes the connection.
-                let _ = conn.next().await;
+                // The timeout closes both streams, including the later request.
+                let mut sibling = conn.next().await.unwrap().unwrap();
+                sibling.receive_bytes().await.unwrap();
+                assert!(
+                    matches!(conn.next().await, Some(Err(error)) if error.is_connection_closed())
+                );
                 return;
             }
 
@@ -137,11 +141,18 @@ async fn test_quic_stream() {
         RecordType::A,
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
-        let reply = client_stream.send(stalled.into()).next().await;
+        let mut first = client_stream.send(stalled.clone().into());
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            client_stream.send(stalled.into()).next().await
+        };
+        let (reply, sibling) = tokio::join!(first.next(), later);
         assert!(
             matches!(reply, Some(Err(crate::NetError::Timeout))),
             "{reply:?}"
         );
+        let error = sibling.unwrap().unwrap_err();
+        assert!(error.is_connection_closed(), "{error:?}");
         server_join.await.unwrap();
     })
     .await

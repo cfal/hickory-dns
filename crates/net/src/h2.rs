@@ -221,7 +221,7 @@ impl<P: RuntimeProvider> HttpsClientStreamBuilder<P> {
         server_name: Arc<str>,
         query_path: Arc<str>,
     ) -> impl Future<Output = Result<HttpsClientStream, NetError>> + Send + 'static {
-        let mut handle = self.provider.create_handle();
+        let handle = self.provider.create_handle();
         let setup = connect_with_handle(
             self.provider.connect_tcp(name_server, self.bind_addr, None),
             self.client_config,
@@ -237,16 +237,7 @@ impl<P: RuntimeProvider> HttpsClientStreamBuilder<P> {
             self.provider.create_handle(),
         );
         async move {
-            // The runtime can retire setup while TLS or HTTP/2 is still handshaking.
-            let (mut result, receive) = futures_channel::oneshot::channel();
-            handle.spawn_bg(async move {
-                tokio::select! {
-                    biased;
-                    _ = poll_fn(|cx| result.poll_canceled(cx)) => {},
-                    stream = setup => { let _ = result.send(stream); },
-                }
-            });
-            let mut stream = receive.await.map_err(|_| {
+            let mut stream = Driver::setup(handle, setup).await.map_err(|_| {
                 context(
                     "DoH setup retired",
                     io::Error::from(io::ErrorKind::ConnectionAborted).into(),

@@ -67,7 +67,10 @@ impl QuicClientStream {
 
         // The client MUST send the DNS query over the selected stream,
         // and MUST indicate through the STREAM FIN mechanism that no further data will be sent on that stream.
-        stream.finish().await?;
+        stream.finish().await.map_err(|err| {
+            // FIN can race a sibling timeout. Only a closed connection merits reconnect.
+            connection.close_reason().map(NetError::from).unwrap_or(err)
+        })?;
 
         stream.receive().await
     }

@@ -34,6 +34,22 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
+    /// Provider retirement cancels pending setup, and a dropped caller releases its task.
+    pub(crate) async fn setup<T: Send + 'static>(
+        mut handle: impl crate::runtime::Spawn + Send,
+        setup: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T, futures_channel::oneshot::Canceled> {
+        let (mut result, receive) = futures_channel::oneshot::channel();
+        handle.spawn_bg(async move {
+            tokio::select! {
+                biased;
+                _ = core::future::poll_fn(|cx| result.poll_canceled(cx)) => {},
+                stream = setup => { let _ = result.send(stream); },
+            }
+        });
+        receive.await
+    }
+
     pub(crate) fn spawn(
         mut handle: impl crate::runtime::Spawn + Send + Sync + 'static,
         connection: impl Future<Output = ()> + Send + 'static,

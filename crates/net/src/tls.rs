@@ -89,7 +89,7 @@ impl<'a, P: RuntimeProvider> TlsClientStreamBuilder<'a, P> {
         self
     }
 
-    /// Sets the timeout for the TCP connect step
+    /// Sets the combined timeout for TCP setup and the TLS handshake
     ///
     /// Defaults to [`CONNECT_TIMEOUT`].
     pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
@@ -125,16 +125,21 @@ impl<'a, P: RuntimeProvider> TlsClientStreamBuilder<'a, P> {
             provider,
         } = self;
 
+        let started = tokio::time::Instant::now();
         let stream = provider
             .connect_tcp(remote_addr, bind_addr, Some(connect_timeout))
             .await?;
+        let remaining = connect_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(NetError::Timeout);
+        }
 
         let (future, sender) = tls_client_connect_with_future(
             stream,
             remote_addr,
             server_name.to_owned(),
             Arc::new(config),
-            connect_timeout,
+            remaining,
         );
 
         let (exchange, bg) = DnsExchange::<P>::from_stream(

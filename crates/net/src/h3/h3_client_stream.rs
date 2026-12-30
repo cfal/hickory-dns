@@ -227,7 +227,7 @@ impl H3ClientStreamBuilder {
         name_server: SocketAddr,
         server_name: Arc<str>,
         path: Arc<str>,
-        handle: impl Spawn + Send + Sync + 'static,
+        handle: impl Spawn + Clone + Send + Sync + 'static,
     ) -> Result<H3ClientStream, NetError> {
         let endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
@@ -235,8 +235,10 @@ impl H3ClientStreamBuilder {
             socket.into_inner(),
             Arc::new(quinn::TokioRuntime),
         )?;
-        self.connect_inner(endpoint, name_server, server_name, path, handle)
+        let setup = self.connect_inner(endpoint, name_server, server_name, path, handle.clone());
+        Driver::setup(handle, setup)
             .await
+            .map_err(|_| NetError::ConnectionClosed)?
     }
 
     async fn connect(
@@ -277,6 +279,7 @@ impl H3ClientStreamBuilder {
         path: Arc<str>,
         handle: impl Spawn + Send + Sync + 'static,
     ) -> Result<H3ClientStream, NetError> {
+        let started = tokio::time::Instant::now();
         let quic_connection = timeout(
             self.connect_timeout,
             connect_quic(
@@ -299,7 +302,8 @@ impl H3ClientStreamBuilder {
         let mut builder = h3::client::builder();
         builder.send_grease(!self.disable_grease);
         let future = builder.build(h3_connection);
-        let (mut driver, send_request) = match timeout(self.connect_timeout, future).await {
+        let remaining = self.connect_timeout.saturating_sub(started.elapsed());
+        let (mut driver, send_request) = match timeout(remaining, future).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(e)) => {
                 return Err(ProtoError::from(format!("h3 connection failed: {e}")).into());
