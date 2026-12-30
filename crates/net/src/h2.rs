@@ -130,6 +130,7 @@ impl HttpsClientStream {
             provider,
             client_config,
             bind_addr: None,
+            post_only: false,
             set_headers: None,
             connect_timeout: CONNECT_TIMEOUT,
             request_timeout: None,
@@ -196,6 +197,7 @@ pub struct HttpsClientStreamBuilder<P> {
     provider: P,
     client_config: Arc<ClientConfig>,
     bind_addr: Option<SocketAddr>,
+    post_only: bool,
     set_headers: Option<Arc<dyn SetHeaders>>,
     connect_timeout: Duration,
     request_timeout: Option<Duration>,
@@ -217,6 +219,12 @@ impl<P: RuntimeProvider> HttpsClientStreamBuilder<P> {
     /// This controls both the TCP connect and the HTTP/2 handshake timeouts.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
+        self
+    }
+
+    /// Uses POST even when a DNS query would fit in a GET request.
+    pub fn post_only(mut self, post_only: bool) -> Self {
+        self.post_only = post_only;
         self
     }
 
@@ -248,6 +256,7 @@ impl<P: RuntimeProvider> HttpsClientStreamBuilder<P> {
                 version: Version::Http2,
                 server_name,
                 query_path,
+                post_only: self.post_only,
                 set_headers: self.set_headers,
             },
             self.connect_timeout,
@@ -293,6 +302,7 @@ pub fn connect(
             version: Version::Http2,
             server_name,
             query_path,
+            post_only: false,
             set_headers,
         },
         connect_timeout,
@@ -432,6 +442,7 @@ mod tests {
                         version: Version::Http2,
                         server_name: Arc::from("test.example"),
                         query_path: Arc::from("/dns-query"),
+                        post_only: false,
                         set_headers: None,
                     }),
                     request_timeout: matches!(outcome, Outcome::Timeout).then_some(Duration::from_millis(100)),

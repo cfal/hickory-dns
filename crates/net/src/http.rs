@@ -30,10 +30,24 @@ pub(crate) struct RequestContext {
     pub(crate) version: Version,
     pub(crate) server_name: Arc<str>,
     pub(crate) query_path: Arc<str>,
+    pub(crate) post_only: bool,
     pub(crate) set_headers: Option<Arc<dyn SetHeaders>>,
 }
 
 impl RequestContext {
+    fn method(&self, op_code: OpCode, len: usize) -> Method {
+        if !self.post_only && op_code == OpCode::Query {
+            let total_len = data_encoding::BASE64URL_NOPAD.encode_len(len)
+                + self.query_path.len()
+                + self.server_name.len()
+                + CLIENT_GET_URI_LEN_PADDING;
+            if total_len <= MAX_CLIENT_GET_URI_LEN {
+                return Method::GET;
+            }
+        }
+        Method::POST
+    }
+
     /// Build the request for `method`, along with the body to send with it, if any.
     ///
     /// `GET` carries the message in the `dns` query parameter and has no body; `POST` carries
@@ -344,16 +358,7 @@ pub(crate) trait HttpSender: Clone + Send + 'static {
             Err(err) => return NetError::from(err).into(),
         };
 
-        let mut method = Method::POST;
-        if op_code == OpCode::Query {
-            let total_len = data_encoding::BASE64URL_NOPAD.encode_len(bytes.len())
-                + self.context().query_path.len()
-                + self.context().server_name.len()
-                + CLIENT_GET_URI_LEN_PADDING;
-            if total_len <= MAX_CLIENT_GET_URI_LEN {
-                method = Method::GET;
-            }
-        };
+        let method = self.context().method(op_code, bytes.len());
 
         let mut sender = self.clone();
         Box::pin(async move {
@@ -494,12 +499,42 @@ mod tests {
     use test_support::subscribe;
 
     #[test]
+    fn post_only_keeps_the_query_out_of_the_uri() {
+        for version in [
+            #[cfg(feature = "__https")]
+            Version::Http2,
+            #[cfg(feature = "__h3")]
+            Version::Http3,
+        ] {
+            let mut cx = RequestContext {
+                version,
+                server_name: Arc::from("ns.example.com"),
+                query_path: Arc::from("/dns-query?profile=one"),
+                post_only: false,
+                set_headers: None,
+            };
+            let bytes = query_bytes();
+            assert_eq!(cx.method(OpCode::Query, bytes.len()), Method::GET);
+            cx.post_only = true;
+            let method = cx.method(OpCode::Query, bytes.len());
+            let (request, body) = cx.build(&method, &bytes).unwrap();
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(
+                request.uri().path_and_query().unwrap(),
+                "/dns-query?profile=one"
+            );
+            assert_eq!(body.as_ref(), Some(&bytes));
+        }
+    }
+
+    #[test]
     #[cfg(feature = "__https")]
     fn test_new_verify_h2() {
         let cx = RequestContext {
             version: Version::Http2,
             server_name: Arc::from("ns.example.com"),
             query_path: Arc::from("/dns-query"),
+            post_only: false,
             set_headers: None,
         };
 
@@ -523,6 +558,7 @@ mod tests {
                 version: Version::Http2,
                 server_name: Arc::from(server_name),
                 query_path: Arc::from("/dns-query"),
+                post_only: false,
                 set_headers: None,
             };
 
@@ -540,6 +576,7 @@ mod tests {
             version: Version::Http2,
             server_name: Arc::from("ns.example.com"),
             query_path: Arc::from("/dns-query"),
+            post_only: false,
             set_headers: Some(Arc::new(vec![(
                 HeaderName::from_static("test-header"),
                 HeaderValue::from_static("test-header-value"),
@@ -571,6 +608,7 @@ mod tests {
             version: Version::Http3,
             server_name: Arc::from("ns.example.com"),
             query_path: Arc::from("/dns-query"),
+            post_only: false,
             set_headers: None,
         };
 
@@ -617,6 +655,7 @@ mod tests {
             version,
             server_name: Arc::from("ns.example.com"),
             query_path: Arc::from("/dns-query"),
+            post_only: false,
             set_headers: None,
         };
         let (request, body) = cx.build(&method, &Bytes::from(msg_bytes)).unwrap();

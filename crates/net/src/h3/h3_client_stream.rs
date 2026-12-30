@@ -52,6 +52,7 @@ impl H3ClientStream {
             crypto_config: None,
             transport_config: Arc::new(super::transport()),
             bind_addr: None,
+            post_only: false,
             set_headers: None,
             disable_grease: false,
             connect_timeout: CONNECT_TIMEOUT,
@@ -115,6 +116,7 @@ pub struct H3ClientStreamBuilder {
     crypto_config: Option<rustls::ClientConfig>,
     transport_config: Arc<TransportConfig>,
     bind_addr: Option<SocketAddr>,
+    post_only: bool,
     set_headers: Option<Arc<dyn SetHeaders>>,
     disable_grease: bool,
     connect_timeout: Duration,
@@ -149,6 +151,12 @@ impl H3ClientStreamBuilder {
     /// This controls the QUIC connect and the HTTP/3 handshake timeouts.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
+        self
+    }
+
+    /// Uses POST even when a DNS query would fit in a GET request.
+    pub fn post_only(mut self, post_only: bool) -> Self {
+        self.post_only = post_only;
         self
     }
 
@@ -280,6 +288,7 @@ impl H3ClientStreamBuilder {
                 version: Version::Http3,
                 server_name,
                 query_path: path,
+                post_only: self.post_only,
                 set_headers: self.set_headers,
             }),
             shutdown_tx,

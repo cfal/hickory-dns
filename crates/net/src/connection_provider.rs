@@ -195,7 +195,8 @@ impl<P: RuntimeProvider> ConnectionProvider for P {
                 let mut builder =
                     HttpsClientStream::builder(Arc::new(cx.tls_config(*disable_sni)), self.clone())
                         .connect_timeout(cx.config.connect_timeout)
-                        .request_timeout(cx.config.timeout);
+                        .request_timeout(cx.config.timeout)
+                        .post_only(cx.config.doh_post_only);
                 if let Some(bind_addr) = config.bind_addr {
                     builder.bind_addr(bind_addr);
                 }
@@ -249,6 +250,7 @@ impl<P: RuntimeProvider> ConnectionProvider for P {
                 let connect = H3ClientStream::builder()
                     .crypto_config(cx.tls_config(*disable_sni))
                     .disable_grease(*disable_grease)
+                    .post_only(cx.config.doh_post_only)
                     .connect_timeout(cx.config.connect_timeout)
                     .build_with_future(
                         binder.bind_quic(bind_addr, remote_addr)?,
@@ -570,6 +572,9 @@ pub struct NetworkConfig {
         serde(default = "default_timeout", with = "duration")
     )]
     pub timeout: Duration,
+    /// Sends all HTTPS and HTTP/3 DNS messages in the POST body, keeping queries out of URLs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub doh_post_only: bool,
     /// Maximum number of active (in-flight) requests per multiplexed connection.
     ///
     /// This limits how many DNS queries can be simultaneously pending on a single
@@ -616,6 +621,7 @@ impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             timeout: default_timeout(),
+            doh_post_only: false,
             max_active_requests: default_max_active_requests(),
             avoid_local_udp_ports: Arc::new(HashSet::new()),
             os_port_selection: false,
