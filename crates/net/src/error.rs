@@ -334,7 +334,10 @@ impl NetError {
                 use h3::error::{ConnectionError, StreamError};
                 use h3::quic::ConnectionErrorIncoming;
 
-                if let StreamError::ConnectionError(ConnectionError::Remote(remote)) = err.as_ref()
+                if let StreamError::ConnectionError {
+                    0: ConnectionError::Remote { 0: remote, .. },
+                    ..
+                } = err.as_ref()
                 {
                     match remote {
                         ConnectionErrorIncoming::ApplicationClose { .. }
