@@ -21,7 +21,7 @@ use hickory_proto::{
     op::{Message, OpCode, Query, ResponseCode},
     rr::{
         Name, RData, Record, RecordType,
-        rdata::{A, NS, SOA, TXT},
+        rdata::{A, CNAME, NS, SOA, TXT},
     },
     serialize::binary::BinDecodable,
 };
@@ -116,6 +116,19 @@ impl MockRecord {
         }
     }
 
+    /// A CNAME record answering an A query for `rr_name`, aliasing it to `target`.
+    pub fn cname(server: IpAddr, rr_name: &Name, target: &Name) -> Self {
+        Self {
+            ns: server,
+            ttl: 3600,
+            query_name: rr_name.clone(),
+            query_type: RecordType::A,
+            record_name: rr_name.clone(),
+            record_data: RData::CNAME(CNAME(target.clone())),
+            section: MockResponseSection::Answer,
+        }
+    }
+
     pub fn ns(server: IpAddr, rr_name: &Name, ns_name: &Name) -> Self {
         Self {
             ns: server,
@@ -147,7 +160,7 @@ impl MockRecord {
             query_type: RecordType::TXT,
             ttl: 0,
             record_name: rr_name.clone(),
-            record_data: RData::TXT(TXT::new(txt_data)),
+            record_data: RData::TXT(TXT::try_new(txt_data.iter().map(|s| s.as_bytes())).unwrap()),
             section: MockResponseSection::Answer,
         }
     }
@@ -581,7 +594,6 @@ impl MockQueryCache {
     }
 }
 
-#[expect(clippy::mutable_key_type)]
 pub fn assert_histogram_sample_count_eq(
     map: &HashMap<CompositeKey, (Option<Unit>, Option<SharedString>, DebugValue)>,
     name: impl Into<KeyName>,
@@ -604,7 +616,6 @@ pub fn assert_histogram_sample_count_eq(
     }
 }
 
-#[expect(clippy::mutable_key_type)]
 pub fn assert_counter_eq(
     map: &HashMap<CompositeKey, (Option<Unit>, Option<SharedString>, DebugValue)>,
     name: impl Into<KeyName>,
@@ -622,7 +633,6 @@ pub fn assert_counter_eq(
     assert_eq!(value, &DebugValue::Counter(expected));
 }
 
-#[expect(clippy::mutable_key_type)]
 pub fn assert_gauge_eq(
     map: &HashMap<CompositeKey, (Option<Unit>, Option<SharedString>, DebugValue)>,
     name: impl Into<KeyName>,

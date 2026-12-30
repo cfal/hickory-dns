@@ -1,11 +1,11 @@
 use std::{fs, path::Path, str::FromStr};
 
 use base64::prelude::*;
-use data_encoding::{BASE32_DNSSEC, HEXUPPER};
+use data_encoding::{BASE32_DNSSEC, HEXUPPER_PERMISSIVE};
 use hickory_proto::{
     dnssec::{
-        Algorithm, Nsec3HashAlgorithm, PublicKeyBuf,
-        rdata::{DNSKEY, DNSSECRData, NSEC, NSEC3, NSEC3PARAM, RRSIG, SigInput},
+        Algorithm, DigestType, Nsec3HashAlgorithm, PublicKeyBuf,
+        rdata::{DNSKEY, DNSSECRData, DS, NSEC, NSEC3, NSEC3PARAM, RRSIG, SigInput},
     },
     rr::{RData, Record, RecordType, domain::Name, rdata},
 };
@@ -169,7 +169,7 @@ pub(crate) fn parse_zone_file(path: &Path) -> Result<Vec<Record>, String> {
                 let salt = if tokens[7] == "-" {
                     vec![]
                 } else {
-                    HEXUPPER
+                    HEXUPPER_PERMISSIVE
                         .decode(tokens[7].as_bytes())
                         .map_err(|e| format!("NSEC3 unable to decode salt: {e:?}"))?
                 };
@@ -179,23 +179,26 @@ pub(crate) fn parse_zone_file(path: &Path) -> Result<Vec<Record>, String> {
                     tokens[1]
                         .parse()
                         .map_err(|e| format!("NSEC3 ttl error: {e:?}"))?,
-                    RData::DNSSEC(DNSSECRData::NSEC3(NSEC3::new(
-                        Nsec3HashAlgorithm::try_from(
-                            tokens[4]
-                                .parse::<u8>()
-                                .map_err(|e| format!("NSEC3PARAM algorithm error: {e:?}"))?,
+                    RData::DNSSEC(DNSSECRData::NSEC3(
+                        NSEC3::try_new(
+                            Nsec3HashAlgorithm::try_from(
+                                tokens[4]
+                                    .parse::<u8>()
+                                    .map_err(|e| format!("NSEC3PARAM algorithm error: {e:?}"))?,
+                            )
+                            .map_err(|e| format!("NSEC3PARAM algorithm error: {e:?}"))?,
+                            tokens[5] == "1",
+                            tokens[6]
+                                .parse()
+                                .map_err(|e| format!("NSEC3 iterations error: {e:?}"))?,
+                            salt,
+                            BASE32_DNSSEC
+                                .decode(tokens[8].as_bytes())
+                                .map_err(|e| format!("NSEC3 base32 decode error: {e:?}"))?,
+                            types,
                         )
-                        .map_err(|e| format!("NSEC3PARAM algorithm error: {e:?}"))?,
-                        tokens[5] == "1",
-                        tokens[6]
-                            .parse()
-                            .map_err(|e| format!("NSEC3 iterations error: {e:?}"))?,
-                        salt,
-                        BASE32_DNSSEC
-                            .decode(tokens[8].as_bytes())
-                            .map_err(|e| format!("NSEC3 base32 decode error: {e:?}"))?,
-                        types,
-                    ))),
+                        .map_err(|e| format!("NSEC3 error: {e}"))?,
+                    )),
                 ));
             }
             "DNSKEY" => {
@@ -224,6 +227,38 @@ pub(crate) fn parse_zone_file(path: &Path) -> Result<Vec<Record>, String> {
                     ))),
                 ));
             }
+            "DS" => {
+                let mut digest = Vec::new();
+                for token in &tokens[7..] {
+                    digest.append(
+                        &mut HEXUPPER_PERMISSIVE
+                            .decode(token.as_bytes())
+                            .map_err(|e| format!("DS digest error: {e:?}"))?,
+                    );
+                }
+                records.push(Record::from_rdata(
+                    Name::from_ascii(tokens[0]).map_err(|e| format!("DS name error: {e:?}"))?,
+                    tokens[1]
+                        .parse()
+                        .map_err(|e| format!("DS ttl error: {e:?}"))?,
+                    RData::DNSSEC(DNSSECRData::DS(DS::new(
+                        tokens[4]
+                            .parse()
+                            .map_err(|e| format!("DS key tag error: {e:?}"))?,
+                        Algorithm::from_u8(
+                            tokens[5]
+                                .parse()
+                                .map_err(|e| format!("DS algorithm error: {e:?}"))?,
+                        ),
+                        DigestType::from(
+                            tokens[6]
+                                .parse::<u8>()
+                                .map_err(|e| format!("DS digest type error: {e:?}"))?,
+                        ),
+                        digest,
+                    ))),
+                ))
+            }
             "NSEC3PARAM" => {
                 records.push(Record::from_rdata(
                     Name::from_ascii(tokens[0])
@@ -231,23 +266,30 @@ pub(crate) fn parse_zone_file(path: &Path) -> Result<Vec<Record>, String> {
                     tokens[1]
                         .parse()
                         .map_err(|e| format!("NSEC3PARAM ttl error: {e:?}"))?,
-                    RData::DNSSEC(DNSSECRData::NSEC3PARAM(NSEC3PARAM::new(
-                        Nsec3HashAlgorithm::try_from(
-                            tokens[4]
-                                .parse::<u8>()
-                                .map_err(|e| format!("NSEC3PARAM algorithm error: {e:?}"))?,
+                    RData::DNSSEC(DNSSECRData::NSEC3PARAM(
+                        NSEC3PARAM::try_new(
+                            Nsec3HashAlgorithm::try_from(
+                                tokens[4]
+                                    .parse::<u8>()
+                                    .map_err(|e| format!("NSEC3PARAM algorithm error: {e:?}"))?,
+                            )
+                            .map_err(|e| format!("NSEC3PARAM algorithm error: {e:?}"))?,
+                            tokens[5] == "1",
+                            tokens[6]
+                                .parse()
+                                .map_err(|e| format!("NSEC3PARAM iterations error: {e:?}"))?,
+                            if tokens[7] == "-" {
+                                vec![]
+                            } else {
+                                HEXUPPER_PERMISSIVE
+                                    .decode(tokens[7].as_bytes())
+                                    .map_err(|e| {
+                                        format!("NSEC3PARAM unable to decode salt: {e:?}")
+                                    })?
+                            },
                         )
-                        .map_err(|e| format!("NSEC3PARAM algorithm error: {e:?}"))?,
-                        tokens[5] == "1",
-                        tokens[6]
-                            .parse()
-                            .map_err(|e| format!("NSEC3PARAM iterations error: {e:?}"))?,
-                        if tokens[7] == "-" {
-                            vec![]
-                        } else {
-                            tokens[8].as_bytes().to_vec()
-                        },
-                    ))),
+                        .map_err(|e| format!("NSEC3PARAM error: {e}"))?,
+                    )),
                 ));
             }
             _ => return Err(format!("unexpected record type: {}", tokens[3])),

@@ -118,6 +118,8 @@ pub(crate) struct Config {
     #[serde(default)]
     pub(crate) disable_prometheus: bool,
     /// Timeout associated to a request before it is closed.
+    ///
+    /// Specifying a timeout of zero will disable the timeout.
     #[serde(
         deserialize_with = "parse_request_timeout",
         default = "default_request_timeout"
@@ -488,6 +490,10 @@ impl ZoneConfig {
     // TODO this is a little ugly for the parse, b/c there is no terminal char
     /// returns the name of the Zone, i.e. the `example.com` of `www.example.com.`
     pub(crate) fn zone(&self) -> Result<Name, ProtoError> {
+        if self.zone.is_empty() {
+            return Err(ProtoError::from("zone name cannot be empty"));
+        }
+
         Name::parse(&self.zone, Some(&Name::new()))
     }
 

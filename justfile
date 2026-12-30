@@ -3,7 +3,7 @@ export TARGET_DIR := join(justfile_directory(), "target")
 export TDNS_BIND_PATH := join(TARGET_DIR, "bind")
 export TEST_DATA := join(join(justfile_directory(), "tests"), "test-data")
 
-NIGHTLY_DATE := "2026-02-05"
+NIGHTLY_DATE := "2026-10-01"
 
 ## MSRV
 MSRV := env_var_or_default('MSRV', "")
@@ -41,7 +41,7 @@ https-aws-lc-rs: (default "--features=https-aws-lc-rs" "--ignore=\\{hickory-prot
 quic-aws-lc-rs: (default "--features=quic-aws-lc-rs" "--ignore=\\{hickory-proto,test-support\\}")
 
 # Check, build, and test all crates with h3-aws-lc-rs enabled
-h3-aws-lc-rs: (default "--features=h3-aws-lc-rs" "--ignore=\\{hickory-proto,hickory-dns,hickory-client,test-support\\}")
+h3-aws-lc-rs: (default "--features=h3-aws-lc-rs" "--ignore=\\{hickory-proto,test-support\\}")
 
 # Check, build, and test all crates with tls-ring enabled
 tls-ring: (default "--features=tls-ring" "--ignore=\\{hickory-proto,test-support\\}")
@@ -53,7 +53,7 @@ https-ring: (default "--features=https-ring" "--ignore=\\{hickory-proto,test-sup
 quic-ring: (default "--features=quic-ring" "--ignore=\\{hickory-proto,test-support\\}")
 
 # Check, build, and test all crates with h3-ring enabled
-h3-ring: (default "--features=h3-ring" "--ignore=\\{hickory-proto,hickory-dns,hickory-client,test-support\\}")
+h3-ring: (default "--features=h3-ring" "--ignore=\\{hickory-proto,test-support\\}")
 
 # Check, build, and test all crates with dnssec-aws-lc-rs enabled
 dnssec-aws-lc-rs: (default "--features=dnssec-aws-lc-rs" "--ignore=\\{test-support\\}")

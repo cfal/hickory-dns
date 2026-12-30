@@ -27,7 +27,7 @@ default = ["sqlite", "resolver", "rustls-platform-verifier"]
 # if enabled, the hickory-dns binary will print ascii-art on start, disable to reduce the binary size
 ascii-art = []
 
-systemd = ["dep:sd-notify"]
+systemd = ["dep:sd-notify", "dep:tracing-journald"]
 blocklist = ["hickory-server/blocklist"]
 recursor = ["hickory-server/recursor"]
 # Recursive Resolution is Experimental!
@@ -39,10 +39,12 @@ metrics = ["hickory-server/metrics", "hickory-resolver/metrics", "dep:metrics", 
 tls-aws-lc-rs = ["hickory-server/tls-aws-lc-rs", "hickory-resolver/tls-aws-lc-rs", "__tls"]
 https-aws-lc-rs = ["hickory-server/https-aws-lc-rs", "hickory-resolver/https-aws-lc-rs", "tls-aws-lc-rs", "__https"]
 quic-aws-lc-rs = ["hickory-server/quic-aws-lc-rs", "hickory-resolver/quic-aws-lc-rs", "tls-aws-lc-rs", "__quic"]
+h3-aws-lc-rs = ["hickory-resolver/h3-aws-lc-rs", "quic-aws-lc-rs"]
 
 tls-ring = ["hickory-server/tls-ring", "hickory-resolver/tls-ring", "__tls"]
 https-ring = ["hickory-server/https-ring", "hickory-resolver/https-ring", "tls-ring", "__https"]
 quic-ring = ["hickory-server/quic-ring", "hickory-resolver/quic-ring", "tls-ring", "__quic"]
+h3-ring = ["hickory-resolver/h3-ring", "quic-ring"]
 
 __tls = ["dep:rustls"]
 __https = []
@@ -84,6 +86,7 @@ thiserror.workspace = true
 time.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std"] }
+tracing-journald = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time", "rt", "signal"] }
 tokio-util = { workspace = true, optional = true }
 toml.workspace = true
